@@ -11,8 +11,9 @@ import "Diagnostics.js" as Diagnostics
 // Everything this plugin knows comes from the system ssh client: `ssh -G` for
 // the effective configuration, `ssh -o BatchMode=yes` for authentication,
 // `ssh-add -l` for the agent. No SSH is implemented here, no credential is
-// ever read, and the only files written are the user's own ~/.ssh/config and
-// the last test result of each host, kept so a restart does not forget them.
+// ever read, and the only files written are the user's own ~/.ssh/config, the
+// last test result of each host, and the launch history that puts the host you
+// used last at the top of the list.
 //
 // Panel.qml, Details.qml and Editor.qml are read-outs of this widget and call
 // back into it, so a two-monitor desktop cannot end up with two disagreeing
