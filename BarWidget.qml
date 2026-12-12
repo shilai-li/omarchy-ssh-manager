@@ -48,6 +48,19 @@ BarWidget {
     return state + "/shilai_li.ssh-manager/results"
   }
 
+  // Where launches are remembered, so the list can start with the host that
+  // was used last. The old JSON store is read once on first start and then
+  // rewritten in the line format bin/history.sh keeps.
+  readonly property string historyPath: {
+    var state = Quickshell.env("XDG_STATE_HOME") || ""
+    if (state.charAt(0) !== "/") state = root.home + "/.local/state"
+    return state + "/shilai_li.ssh-manager/history"
+  }
+  readonly property string legacyHistoryPath: root.home + "/.local/state/ssh-manager/history.json"
+
+  property var history: []
+  readonly property var recencyByName: Diagnostics.historyMap(root.history)
+
   // The scripts ship next to this file. Deriving the directory from the QML
   // URL keeps the plugin working wherever it is installed, rather than
   // hardcoding the id under ~/.config/omarchy/plugins.
@@ -348,6 +361,66 @@ BarWidget {
     root.saveResults()
   }
 
+  // ---- Launch history. Read when the widget starts and again whenever the
+  //      panel opens, so a launch on another monitor is picked up; written
+  //      after every launch. The store can only reorder a list, never launch
+  //      or edit anything.
+  property bool historyLoaded: false
+  property bool historyDirty: false
+  property string pendingHistory: ""
+
+  function loadHistory() {
+    if (historyReadProc.running || legacyHistoryProc.running || historyWriteProc.running) return
+    historyReadProc.running = true
+  }
+
+  // A launch this session already recorded is newer than anything on disk, so
+  // merging keeps both and lets the newer timestamp win for the same alias.
+  function applyHistory(text, statusText) {
+    var status = Diagnostics.parseIoStatus(statusText)
+    if (status.state === "ok") {
+      root.history = Diagnostics.mergeHistory(root.history, Diagnostics.parseHistory(text))
+      root.historyLoaded = true
+      if (root.historyDirty) root.saveHistory()
+      return
+    }
+    if (status.state === "missing" && !root.historyLoaded) {
+      legacyHistoryProc.running = true
+      return
+    }
+    root.historyLoaded = true
+    if (root.historyDirty) root.saveHistory()
+  }
+
+  // The old version kept a JSON array at history.json. Read it once and let
+  // the next save publish the same entries in the line format, timestamps
+  // intact.
+  function applyLegacyHistory(text, statusText) {
+    var status = Diagnostics.parseIoStatus(statusText)
+    if (status.state === "ok") {
+      root.history = Diagnostics.mergeHistory(root.history, Diagnostics.parseHistory(text))
+      root.historyDirty = true
+    }
+    root.historyLoaded = true
+    if (root.historyDirty) root.saveHistory()
+  }
+
+  function recordHistory(name) {
+    root.history = Diagnostics.recordLaunch(root.history, name, Math.floor(Date.now() / 1000))
+    root.saveHistory()
+  }
+
+  function saveHistory() {
+    if (!root.historyLoaded || historyWriteProc.running) {
+      root.historyDirty = true
+      return
+    }
+    root.historyDirty = false
+    root.pendingHistory = Diagnostics.serializeHistory(root.history)
+    historyWriteProc.command = root.script("history.sh").concat(["write", root.historyPath])
+    historyWriteProc.running = true
+  }
+
   function planFor(name) {
     var host = root.hostByName(name)
     return Diagnostics.identityPlan(root.effectiveFor(name), root.agent,
@@ -446,6 +519,7 @@ BarWidget {
     var alias = root.knownAlias(name)
     if (alias === "") return false
     Quickshell.execDetached([root.shellBin, "-c", root.launchScript, "ssh-manager", alias])
+    root.recordHistory(alias)
     return true
   }
 
@@ -542,6 +616,7 @@ BarWidget {
   Component.onCompleted: {
     root.refresh()
     resultsReadProc.running = true
+    historyReadProc.running = true
     root.applyStartHidden()
     if (root.hideWhileRecording) root.checkRecording()
   }
@@ -559,6 +634,9 @@ BarWidget {
     probeProc.running = false
     resultsReadProc.running = false
     resultsWriteProc.running = false
+    historyReadProc.running = false
+    legacyHistoryProc.running = false
+    historyWriteProc.running = false
     recordingProc.running = false
     settingProc.running = false
     pasteProc.running = false
@@ -691,6 +769,45 @@ BarWidget {
     }
   }
 
+  Process {
+    id: historyReadProc
+    command: root.script("history.sh").concat(["list", root.historyPath])
+    environment: root.trustedEnv
+    stdout: StdioCollector { id: historyOut; waitForEnd: true }
+    stderr: StdioCollector { id: historyStatus; waitForEnd: true }
+    onExited: root.applyHistory(historyOut.text, historyStatus.text)
+  }
+
+  Process {
+    id: legacyHistoryProc
+    command: root.script("history.sh").concat(["list", root.legacyHistoryPath])
+    environment: root.trustedEnv
+    stdout: StdioCollector { id: legacyHistoryOut; waitForEnd: true }
+    stderr: StdioCollector { id: legacyHistoryStatus; waitForEnd: true }
+    onExited: root.applyLegacyHistory(legacyHistoryOut.text, legacyHistoryStatus.text)
+  }
+
+  // A launch is recorded as a whole-file write: the in-memory list is already
+  // ordered, and the helper merges it with the store under a lock so two
+  // widgets cannot lose each other's launches.
+  Process {
+    id: historyWriteProc
+    environment: root.trustedEnv
+    stdinEnabled: true
+    stdout: StdioCollector { id: historyWriteStatus; waitForEnd: true }
+    onStarted: {
+      var text = root.pendingHistory
+      historyWriteProc.write(String(SshConfig.utf8Length(text)) + "\n")
+      historyWriteProc.write(text)
+    }
+    onExited: {
+      var status = Diagnostics.parseIoStatus(historyWriteStatus.text)
+      root.pendingHistory = ""
+      if (status.state === "ok" && root.historyDirty) Qt.callLater(root.saveHistory)
+      else if (status.state !== "ok") root.historyDirty = true
+    }
+  }
+
   Timer {
     interval: 30000
     repeat: true
@@ -753,6 +870,9 @@ BarWidget {
   Deadline { proc: probeProc; what: "Testing the host" }
   Deadline { proc: resultsReadProc; what: "Reading the remembered results" }
   Deadline { proc: resultsWriteProc; what: "Saving the test results" }
+  Deadline { proc: historyReadProc; what: "Reading the launch history" }
+  Deadline { proc: legacyHistoryProc; what: "Reading the old launch history" }
+  Deadline { proc: historyWriteProc; what: "Saving the launch history" }
   Deadline { proc: recordingProc; what: "Checking for a screen recording" }
   Deadline { proc: settingProc; what: "Saving the setting" }
   Deadline { proc: pasteProc; what: "Reading the clipboard" }

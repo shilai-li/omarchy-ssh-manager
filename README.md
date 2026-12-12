@@ -72,9 +72,11 @@ The widget lands on the right of the bar. Move it with `omarchy bar move`.
 omarchy plugin remove shilai_li.ssh-manager
 ```
 
-The one thing it keeps of its own is the last test result of each host, in
-`~/.local/state/shilai_li.ssh-manager/` — remove that directory too if you want
-it gone.
+The one thing it keeps of its own is the last test result of each host and the
+last time each host was launched, in `~/.local/state/shilai_li.ssh-manager/` —
+remove that directory too if you want it gone. A launch history written by an
+older version at `~/.local/state/ssh-manager/history.json` is read once and
+moved into it.
 
 ---
 
@@ -82,10 +84,17 @@ it gone.
 
 ### The list
 
-Every `Host` entry ssh reads, including the ones in `Include`d files, in the
-order ssh reads them. Wildcard entries (`Host *`) sort to the bottom and are
-marked as patterns — they are not somewhere to connect, but they are usually
-where a surprising value came from.
+Every `Host` entry ssh reads, including the ones in `Include`d files. Hosts you
+have launched come first, most recently used at the top with a `used … ago`
+note under the name, and the rest follow in alphabetical order. Wildcard
+entries (`Host *`) sort to the bottom and are marked as patterns — they are not
+somewhere to connect, but they are usually where a surprising value came from.
+
+Opening the panel puts the cursor on the host you used last, so `enter` repeats
+it. The launch history holds the last 50 launches under
+`~/.local/state/shilai_li.ssh-manager/`; it only changes the order, never what
+a host name means, and a host you have never launched is still one keypress
+away by typing part of its name.
 
 Each row starts with a square that says what the last test found. The glyph
 differs for every state, so it reads the same on a theme whose warning color

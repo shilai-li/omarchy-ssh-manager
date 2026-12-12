@@ -665,17 +665,174 @@ function hostBadge(host, probe) {
   return { state: state, text: "Error" }
 }
 
-// Concrete hosts in the order the files declare them, then the wildcard
-// blocks. A pattern is not somewhere to connect, but it is where a surprising
-// value usually comes from, so it belongs at the bottom of the list rather
-// than out of it.
-function orderHosts(hosts) {
+// ------------------------------------------------------- launch history
+
+// How many launches the store or the widget's own memory may hold. The file
+// helper enforces the same number; this is the widget-side ceiling so the
+// in-memory list and store cannot drift.
+var HISTORY_LIMIT = 50
+
+function pad2(value) { return value < 10 ? "0" + value : "" + value }
+
+// The launch-history store: one line per launch, newest first,
+//   H <unix-seconds> <alias>
+// Alias last, like the remembered results, because it is the field that may
+// contain anything. The file is a preference used for sorting, never a launch
+// vector: a name that is not in the configuration is ignored, and a poison
+// value must cost nothing but the ordering it bought.
+function parseHistory(text) {
+  var raw = trim(text || "")
+  if (raw === "") return []
+
+  var entries = []
+  if (raw.charAt(0) === "[") {
+    var value
+    try { value = JSON.parse(raw) } catch (e) { return [] }
+    if (!Array.isArray(value)) return []
+    for (var i = 0; i < value.length; i++) {
+      var item = value[i]
+      if (!item) continue
+      entries.push({ name: item.name, ts: item.ts })
+    }
+    return normalizeHistory(entries)
+  }
+
+  var lines = raw.split("\n")
+  for (var l = 0; l < lines.length; l++) {
+    var fields = lines[l].split("\t")
+    if (fields.length !== 3 || fields[0] !== "H") continue
+    if (!/^[0-9]{1,12}$/.test(fields[1])) continue
+    entries.push({ name: fields[2], ts: Number(fields[1]) })
+  }
+  return normalizeHistory(entries)
+}
+
+// Newest first, one entry per alias. A store written by an older version is
+// sorted here rather than trusted line by line.
+function normalizeHistory(entries) {
+  var now = Math.floor(Date.now() / 1000)
+  var best = {}
+  var order = []
+
+  for (var i = 0; i < (entries || []).length; i++) {
+    var entry = entries[i]
+    if (!entry) continue
+    var name = entry.name
+    var ts = entry.ts
+    if (!validAlias(name)) continue
+    if (typeof ts !== "number" || !isFinite(ts)) continue
+    if (ts < 0 || ts > now + 86400) continue
+    ts = Math.floor(ts)
+    var key = ":" + name
+    if (best[key] === undefined) {
+      best[key] = { ts: ts, at: i }
+      order.push(key)
+    } else if (ts > best[key].ts) {
+      best[key].ts = ts
+    }
+  }
+
+  order.sort(function(a, b) {
+    if (best[a].ts !== best[b].ts) return best[b].ts - best[a].ts
+    return best[a].at - best[b].at
+  })
+
+  var out = []
+  for (var j = 0; j < order.length && out.length < HISTORY_LIMIT; j++) {
+    var key = order[j]
+    out.push({ name: key.slice(1), ts: best[key].ts })
+  }
+  return out
+}
+
+function mergeHistory(first, second) {
+  return normalizeHistory((first || []).concat(second || []))
+}
+
+// A name → timestamp map for the list to sort by. Keys carry the same `:`
+// prefix the rest of the file uses, so an alias called `constructor` cannot
+// collide with an Object.prototype member.
+function historyMap(history) {
+  var map = {}
+  var entries = normalizeHistory(history)
+  for (var i = 0; i < entries.length; i++) map[":" + entries[i].name] = entries[i].ts
+  return map
+}
+
+function historyAt(map, name) {
+  return map ? map[":" + name] : undefined
+}
+
+// A launch puts its alias at the front immediately, so the next open of the
+// panel is already ordered even before the store write lands.
+function recordLaunch(history, name, ts) {
+  if (!validAlias(name) || typeof ts !== "number" || !isFinite(ts)) return normalizeHistory(history)
+  var out = [{ name: name, ts: Math.floor(ts) }]
+  for (var i = 0; i < (history || []).length; i++) {
+    var entry = history[i]
+    if (!entry || entry.name === name) continue
+    if (!validAlias(entry.name) || typeof entry.ts !== "number" || !isFinite(entry.ts)) continue
+    out.push({ name: entry.name, ts: Math.floor(entry.ts) })
+    if (out.length >= HISTORY_LIMIT) break
+  }
+  return out
+}
+
+function serializeHistory(history) {
+  var entries = normalizeHistory(history)
+  var lines = []
+  for (var i = 0; i < entries.length; i++) lines.push(["H", entries[i].ts, entries[i].name].join("\t"))
+  return lines.length > 0 ? lines.join("\n") + "\n" : ""
+}
+
+// The time since a launch, in words. Seconds is more than anyone needs and a
+// wall date is what the far end of the list deserves.
+function relativeTime(ts, now) {
+  if (typeof ts !== "number" || !isFinite(ts)) return ""
+  var at = now
+  if (typeof at !== "number" || !isFinite(at) || at <= 0) at = Math.floor(Date.now() / 1000)
+  var delta = Math.floor(at - ts)
+  if (delta < 5) return "just now"
+  if (delta < 90) return delta + " s ago"
+  var m = Math.floor(delta / 60)
+  if (m < 60) return m + " min ago"
+  var h = Math.floor(m / 60)
+  if (h < 48) return h + " h ago"
+  var d = Math.floor(h / 24)
+  if (d < 30) return d + " d ago"
+  var date = new Date(ts * 1000)
+  var label = pad2(date.getMonth() + 1) + "-" + pad2(date.getDate())
+  if (date.getFullYear() !== new Date(at * 1000).getFullYear()) label = date.getFullYear() + "-" + label
+  return label
+}
+
+// Concrete hosts, newest launch first — a host that was launched yesterday
+// sorts above one that was not launched at all, and one launched ten minutes
+// ago sorts above both. The ones nobody launched fall back to alphabetical
+// order, so there is still a place to find a host you have never been to.
+// The wildcard blocks stay at the bottom, as they always were.
+function orderHosts(hosts, recency) {
+  var rec = recency || {}
   var concrete = []
   var patterns = []
   for (var i = 0; i < (hosts || []).length; i++) {
     if (hosts[i].wildcard) patterns.push(hosts[i])
     else concrete.push(hosts[i])
   }
+  concrete.sort(function(a, b) {
+    var at = historyAt(rec, a.name)
+    var bt = historyAt(rec, b.name)
+    var ah = typeof at === "number"
+    var bh = typeof bt === "number"
+    if (ah && !bh) return -1
+    if (!ah && bh) return 1
+    if (ah && bh && at !== bt) return bt - at
+    var an = a.name.toLowerCase()
+    var bn = b.name.toLowerCase()
+    if (an < bn) return -1
+    if (an > bn) return 1
+    return 0
+  })
   return concrete.concat(patterns)
 }
 
@@ -752,6 +909,15 @@ if (typeof module !== "undefined" && module.exports) {
     parseResults: parseResults,
     ageText: ageText,
     RESULT_MAX_AGE: RESULT_MAX_AGE,
+    HISTORY_LIMIT: HISTORY_LIMIT,
+    parseHistory: parseHistory,
+    normalizeHistory: normalizeHistory,
+    mergeHistory: mergeHistory,
+    historyMap: historyMap,
+    historyAt: historyAt,
+    recordLaunch: recordLaunch,
+    serializeHistory: serializeHistory,
+    relativeTime: relativeTime,
     orderHosts: orderHosts,
     filterHosts: filterHosts,
     clampIndex: clampIndex,

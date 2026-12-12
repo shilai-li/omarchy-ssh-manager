@@ -70,6 +70,7 @@ bin/effective.sh      ssh -G, plus which identity files exist and their fingerpr
 bin/probe.sh          TCP reachability and authentication, without a session
 bin/agent.sh          ssh-add -l, bounded, with its exit status intact
 bin/results.sh        the last test of each host, remembered across restarts
+bin/history.sh        which hosts were launched, newest first, for the list order
 bin/recording.sh      whether a screen recorder runs, for hiding
 bin/setting.sh        save one of this widget's two settings through omarchy-bar
 bin/clipboard.sh      the clipboard's text for one paste, bounded, via wl-paste
@@ -176,6 +177,19 @@ and forgotten when its host is edited or removed, and only `t` asks the host
 again. The file holds alias, outcome codes and time — never ssh's message,
 which can quote an address — and `parseResults` re-validates every field,
 because the file is as writable by a local peer as `~/.ssh/config` is.
+
+**A launch history only reorders; it never launches.** `bin/history.sh` keeps
+the alias and time of the last 50 launches under
+`$XDG_STATE_HOME/shilai_li.ssh-manager/history`, and the list sorts by it,
+newest first, with the unused hosts in alphabetical order and the wildcard
+blocks still at the bottom. Like the remembered results, the store is a
+preference and not a launch vector: `parseHistory` re-validates every field, a
+name that is no longer in the configuration is ignored, and the name that is
+connected to still comes from `knownAlias` against the configuration as it
+stands. A launch updates the in-memory list before the write lands, so the next
+open is ordered even if the store refuses. The old JSON store at
+`$XDG_STATE_HOME/ssh-manager/history.json` is read once and rewritten in the
+line format with its timestamps intact.
 
 **Shape carries status, not only color.** Themes may define `urgent` as any
 color, and several map it to the same hue as the accent. The row squares and
@@ -290,10 +304,11 @@ widget silently fails to appear.
 2. No new dependencies. QML + Quickshell + the shell's singletons + OpenSSH,
    and `wl-paste` for a paste only — Omarchy's own clipboard plugin depends on
    it, and without it a paste reports that it is missing.
-3. Plugins run unsandboxed. This plugin writes two files and no others:
-   `~/.ssh/config`, only through `SshConfig.upsertHost`/`removeHost`, and the
-   remembered results, only through `bin/results.sh`. Its two settings live in
-   the shell's `shell.json` and are changed only by `omarchy-bar set`, through
+3. Plugins run unsandboxed. This plugin writes three files and no others:
+   `~/.ssh/config`, only through `SshConfig.upsertHost`/`removeHost`; the
+   remembered results, only through `bin/results.sh`; and the launch history,
+   only through `bin/history.sh`. Its two settings live in the shell's
+   `shell.json` and are changed only by `omarchy-bar set`, through
    `bin/setting.sh`, which accepts nothing but those two keys as booleans. No
    network, no `sudo`, no writes anywhere else, ever.
 4. Never weaken an ssh option to make a test pass. If a probe cannot answer
