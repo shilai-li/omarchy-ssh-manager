@@ -672,8 +672,6 @@ function hostBadge(host, probe) {
 // in-memory list and store cannot drift.
 var HISTORY_LIMIT = 50
 
-function pad2(value) { return value < 10 ? "0" + value : "" + value }
-
 // The launch-history store: one line per launch, newest first,
 //   H <unix-seconds> <alias>
 // Alias last, like the remembered results, because it is the field that may
@@ -685,18 +683,6 @@ function parseHistory(text) {
   if (raw === "") return []
 
   var entries = []
-  if (raw.charAt(0) === "[") {
-    var value
-    try { value = JSON.parse(raw) } catch (e) { return [] }
-    if (!Array.isArray(value)) return []
-    for (var i = 0; i < value.length; i++) {
-      var item = value[i]
-      if (!item) continue
-      entries.push({ name: item.name, ts: item.ts })
-    }
-    return normalizeHistory(entries)
-  }
-
   var lines = raw.split("\n")
   for (var l = 0; l < lines.length; l++) {
     var fields = lines[l].split("\t")
@@ -778,62 +764,52 @@ function recordLaunch(history, name, ts) {
   return out
 }
 
-function serializeHistory(history) {
+// Only the aliases in the config right now are kept, so a removed or renamed
+// host is not remembered on its behalf — unless the config could not be read,
+// in which case an empty list says nothing and pruning by it would wipe the
+// whole store.
+function serializeHistory(history, aliases) {
+  var keep = null
+  if (aliases) {
+    keep = {}
+    for (var a = 0; a < aliases.length; a++) keep[":" + aliases[a]] = true
+  }
   var entries = normalizeHistory(history)
   var lines = []
-  for (var i = 0; i < entries.length; i++) lines.push(["H", entries[i].ts, entries[i].name].join("\t"))
+  for (var i = 0; i < entries.length; i++) {
+    if (keep && !keep[":" + entries[i].name]) continue
+    lines.push(["H", entries[i].ts, entries[i].name].join("\t"))
+  }
   return lines.length > 0 ? lines.join("\n") + "\n" : ""
-}
-
-// The time since a launch, in words. Seconds is more than anyone needs and a
-// wall date is what the far end of the list deserves.
-function relativeTime(ts, now) {
-  if (typeof ts !== "number" || !isFinite(ts)) return ""
-  var at = now
-  if (typeof at !== "number" || !isFinite(at) || at <= 0) at = Math.floor(Date.now() / 1000)
-  var delta = Math.floor(at - ts)
-  if (delta < 5) return "just now"
-  if (delta < 90) return delta + " s ago"
-  var m = Math.floor(delta / 60)
-  if (m < 60) return m + " min ago"
-  var h = Math.floor(m / 60)
-  if (h < 48) return h + " h ago"
-  var d = Math.floor(h / 24)
-  if (d < 30) return d + " d ago"
-  var date = new Date(ts * 1000)
-  var label = pad2(date.getMonth() + 1) + "-" + pad2(date.getDate())
-  if (date.getFullYear() !== new Date(at * 1000).getFullYear()) label = date.getFullYear() + "-" + label
-  return label
 }
 
 // Concrete hosts, newest launch first — a host that was launched yesterday
 // sorts above one that was not launched at all, and one launched ten minutes
-// ago sorts above both. The ones nobody launched fall back to alphabetical
-// order, so there is still a place to find a host you have never been to.
-// The wildcard blocks stay at the bottom, as they always were.
+// ago sorts above both. The ones nobody launched keep the order the config
+// declares them in, which is the order ssh reads them. The wildcard blocks
+// stay at the bottom, as they always were.
 function orderHosts(hosts, recency) {
   var rec = recency || {}
   var concrete = []
   var patterns = []
   for (var i = 0; i < (hosts || []).length; i++) {
-    if (hosts[i].wildcard) patterns.push(hosts[i])
-    else concrete.push(hosts[i])
+    if (hosts[i].wildcard) patterns.push({ host: hosts[i], at: i })
+    else concrete.push({ host: hosts[i], at: i })
   }
   concrete.sort(function(a, b) {
-    var at = historyAt(rec, a.name)
-    var bt = historyAt(rec, b.name)
+    var at = historyAt(rec, a.host.name)
+    var bt = historyAt(rec, b.host.name)
     var ah = typeof at === "number"
     var bh = typeof bt === "number"
     if (ah && !bh) return -1
     if (!ah && bh) return 1
     if (ah && bh && at !== bt) return bt - at
-    var an = a.name.toLowerCase()
-    var bn = b.name.toLowerCase()
-    if (an < bn) return -1
-    if (an > bn) return 1
-    return 0
+    return a.at - b.at
   })
-  return concrete.concat(patterns)
+  var out = []
+  for (var j = 0; j < concrete.length; j++) out.push(concrete[j].host)
+  for (var k = 0; k < patterns.length; k++) out.push(patterns[k].host)
+  return out
 }
 
 // Substring matching over the name, the hostname and the user — the three
@@ -917,7 +893,7 @@ if (typeof module !== "undefined" && module.exports) {
     historyAt: historyAt,
     recordLaunch: recordLaunch,
     serializeHistory: serializeHistory,
-    relativeTime: relativeTime,
+
     orderHosts: orderHosts,
     filterHosts: filterHosts,
     clampIndex: clampIndex,

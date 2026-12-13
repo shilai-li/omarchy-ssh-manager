@@ -452,8 +452,10 @@ check("a launched host sorts above the rest, newest first", () => {
   eq(D.orderHosts(hosts, D.historyMap([{ name: "c", ts: 100 }, { name: "b", ts: 200 }])).map(h => h.name),
      ["b", "c", "a"])
   eq(D.orderHosts(hosts, D.historyMap([{ name: "a", ts: 5 }])).map(h => h.name),
-     ["a", "b", "c"], "used first, unused alphabetical")
-  eq(D.orderHosts(hosts).map(h => h.name), ["a", "b", "c"], "nothing used, alphabetical")
+     ["a", "b", "c"], "used first, the rest keep config order")
+  eq(D.orderHosts(hosts).map(h => h.name), ["b", "a", "c"], "nothing used, config order")
+  eq(D.orderHosts([{ name: "z" }, { name: "a" }, { name: "m" }]).map(h => h.name),
+     ["z", "a", "m"], "the fallback is the order ssh reads")
   eq(D.orderHosts([{ name: "*", wildcard: true }, { name: "b" }, { name: "a" }],
                   D.historyMap([{ name: "b", ts: 9 }])).map(h => h.name),
      ["b", "a", "*"])
@@ -462,14 +464,18 @@ check("a launched host sorts above the rest, newest first", () => {
 check("a history entry is told from a poison value", () => {
   eq(D.parseHistory(""), [])
   eq(D.parseHistory("not a store"), [])
-  eq(D.parseHistory("null"), [], "a JSON null is not an array")
-  eq(D.parseHistory("[{\"name\":1}]"), [])
-  eq(D.parseHistory("[{\"name\":\"a\",\"ts\":-5},{\"name\":\"b\",\"ts\":\"x\"}]"), [])
-  eq(D.parseHistory("[{\"name\":\"ok-host\",\"ts\":100}]").map(e => e.name), ["ok-host"], "the old JSON store still reads")
-  eq(D.parseHistory("[{\"name\":\"bad name\",\"ts\":100}]"), [], "a compound name is not a launch")
+  eq(D.parseHistory("null"), [])
   eq(D.parseHistory("H\t100\tok-host\n").map(e => e.name), ["ok-host"], "the line store reads")
   eq(D.parseHistory("H\tnot-a-time\tok-host\n"), [])
   eq(D.parseHistory("H\t100\tbad name\n"), [])
+  eq(D.parseHistory("H\t100\tok-host\textra\n"), [])
+})
+
+check("only hosts still in the config are written back", () => {
+  const history = [{ name: "kept", ts: NOW }, { name: "gone", ts: NOW - 10 }]
+  eq(D.serializeHistory(history, ["kept"]), "H\t" + NOW + "\tkept\n")
+  eq(D.serializeHistory(history), "H\t" + NOW + "\tkept\nH\t" + (NOW - 10) + "\tgone\n",
+     "a config that could not be read prunes nothing")
 })
 
 check("history is newest first, once per alias, and capped", () => {
@@ -499,14 +505,6 @@ check("a launch is recorded without waiting for the store", () => {
   eq(D.serializeHistory(history), "H\t" + NOW + "\tbeta\nH\t" + NOW + "\talpha\n")
   eq(D.mergeHistory(history, [{ name: "gamma", ts: NOW - 10 }]).map(e => e.name),
      ["beta", "alpha", "gamma"])
-})
-
-check("relative time is a word even for an old date", () => {
-  eq(D.relativeTime("x"), "", "a broken input is silent")
-  ok(typeof D.relativeTime(0, NOW) === "string" && D.relativeTime(0, NOW) !== "")
-  eq(D.relativeTime(NOW - 120, NOW), "2 min ago")
-  eq(D.relativeTime(NOW - 3, NOW), "just now")
-  eq(D.relativeTime(NOW - 86400 * 2, NOW), "2 d ago")
 })
 
 report("Diagnostics")

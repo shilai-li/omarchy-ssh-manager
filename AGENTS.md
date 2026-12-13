@@ -181,15 +181,15 @@ because the file is as writable by a local peer as `~/.ssh/config` is.
 **A launch history only reorders; it never launches.** `bin/history.sh` keeps
 the alias and time of the last 50 launches under
 `$XDG_STATE_HOME/shilai_li.ssh-manager/history`, and the list sorts by it,
-newest first, with the unused hosts in alphabetical order and the wildcard
-blocks still at the bottom. Like the remembered results, the store is a
-preference and not a launch vector: `parseHistory` re-validates every field, a
-name that is no longer in the configuration is ignored, and the name that is
-connected to still comes from `knownAlias` against the configuration as it
-stands. A launch updates the in-memory list before the write lands, so the next
-open is ordered even if the store refuses. The old JSON store at
-`$XDG_STATE_HOME/ssh-manager/history.json` is read once and rewritten in the
-line format with its timestamps intact.
+newest first, with the unused hosts in the order the config declares them and
+the wildcard blocks still at the bottom. Like the remembered results, the
+store is a preference and not a launch vector: `parseHistory` re-validates
+every field, a name that is no longer in the configuration is ignored, and
+the name that is connected to still comes from `knownAlias` against the
+configuration as it stands. A launch updates the in-memory list before the write lands, so the next
+open is ordered even if the store refuses. Only hosts still in the
+configuration are written back, so a removed or renamed host is not remembered
+under its old name.
 
 **Shape carries status, not only color.** Themes may define `urgent` as any
 color, and several map it to the same hue as the accent. The row squares and

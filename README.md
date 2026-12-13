@@ -74,9 +74,7 @@ omarchy plugin remove shilai_li.ssh-manager
 
 The one thing it keeps of its own is the last test result of each host and the
 last time each host was launched, in `~/.local/state/shilai_li.ssh-manager/` —
-remove that directory too if you want it gone. A launch history written by an
-older version at `~/.local/state/ssh-manager/history.json` is read once and
-moved into it.
+remove that directory too if you want it gone.
 
 ---
 
@@ -86,7 +84,7 @@ moved into it.
 
 Every `Host` entry ssh reads, including the ones in `Include`d files. Hosts you
 have launched come first, most recently used at the top with a `used … ago`
-note under the name, and the rest follow in alphabetical order. Wildcard
+note under the name, and the rest keep the order ssh reads them in. Wildcard
 entries (`Host *`) sort to the bottom and are marked as patterns — they are not
 somewhere to connect, but they are usually where a surprising value came from.
 

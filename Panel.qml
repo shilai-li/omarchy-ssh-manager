@@ -799,7 +799,8 @@ Panel {
             : Diagnostics.plainLabel(Diagnostics.hostSubtitle(row.entry), 120)
           var rec = root.host ? Diagnostics.historyAt(root.host.recencyByName, row.entry.name) : undefined
           if (rec === undefined) return base
-          var used = "used " + Diagnostics.relativeTime(rec, root.now)
+          var age = Diagnostics.ageText(rec, root.now)
+          var used = age === "" ? "used just now" : "used " + age
           return base === "" ? used : base + " · " + used
         }
         color: root.hidden && !row.pattern ? Qt.darker(root.contentForeground, 2.0) : root.dim

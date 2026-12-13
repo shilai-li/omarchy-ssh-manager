@@ -49,15 +49,13 @@ BarWidget {
     return state + "/shilai_li.ssh-manager/results"
   }
 
-  // Where launches are remembered, so the list can start with the host that
-  // was used last. The old JSON store is read once on first start and then
-  // rewritten in the line format bin/history.sh keeps.
+  // Where launches are remembered, next to the test results, so the list can
+  // start with the host that was used last.
   readonly property string historyPath: {
     var state = Quickshell.env("XDG_STATE_HOME") || ""
     if (state.charAt(0) !== "/") state = root.home + "/.local/state"
     return state + "/shilai_li.ssh-manager/history"
   }
-  readonly property string legacyHistoryPath: root.home + "/.local/state/ssh-manager/history.json"
 
   property var history: []
   readonly property var recencyByName: Diagnostics.historyMap(root.history)
@@ -371,7 +369,7 @@ BarWidget {
   property string pendingHistory: ""
 
   function loadHistory() {
-    if (historyReadProc.running || legacyHistoryProc.running || historyWriteProc.running) return
+    if (historyReadProc.running || historyWriteProc.running) return
     historyReadProc.running = true
   }
 
@@ -381,26 +379,6 @@ BarWidget {
     var status = Diagnostics.parseIoStatus(statusText)
     if (status.state === "ok") {
       root.history = Diagnostics.mergeHistory(root.history, Diagnostics.parseHistory(text))
-      root.historyLoaded = true
-      if (root.historyDirty) root.saveHistory()
-      return
-    }
-    if (status.state === "missing" && !root.historyLoaded) {
-      legacyHistoryProc.running = true
-      return
-    }
-    root.historyLoaded = true
-    if (root.historyDirty) root.saveHistory()
-  }
-
-  // The old version kept a JSON array at history.json. Read it once and let
-  // the next save publish the same entries in the line format, timestamps
-  // intact.
-  function applyLegacyHistory(text, statusText) {
-    var status = Diagnostics.parseIoStatus(statusText)
-    if (status.state === "ok") {
-      root.history = Diagnostics.mergeHistory(root.history, Diagnostics.parseHistory(text))
-      root.historyDirty = true
     }
     root.historyLoaded = true
     if (root.historyDirty) root.saveHistory()
@@ -408,7 +386,11 @@ BarWidget {
 
   function recordHistory(name) {
     root.history = Diagnostics.recordLaunch(root.history, name, Math.floor(Date.now() / 1000))
-    root.saveHistory()
+    // Read the store again before overwriting it, so a launch from another
+    // bar surface that landed since this panel opened is kept. The read
+    // merges, then the dirty flag saves the result.
+    root.historyDirty = true
+    root.loadHistory()
   }
 
   function saveHistory() {
@@ -417,9 +399,30 @@ BarWidget {
       return
     }
     root.historyDirty = false
-    root.pendingHistory = Diagnostics.serializeHistory(root.history)
+    // Like the remembered test results, only hosts that are still in the
+    // config are kept. A config that could not be read says nothing, so it
+    // must not prune the store.
+    var aliases = null
+    if (root.configState === "ok" || root.configState === "missing") {
+      aliases = []
+      for (var i = 0; i < root.hosts.length; i++) if (!root.hosts[i].wildcard) aliases.push(root.hosts[i].name)
+    }
+    root.pendingHistory = Diagnostics.serializeHistory(root.history, aliases)
     historyWriteProc.command = root.script("history.sh").concat(["write", root.historyPath])
     historyWriteProc.running = true
+  }
+
+  // A renamed or removed host no longer has launches under its old name.
+  function forgetHistory(names) {
+    var next = []
+    var changed = false
+    for (var i = 0; i < root.history.length; i++) {
+      if (names.indexOf(root.history[i].name) >= 0) { changed = true; continue }
+      next.push(root.history[i])
+    }
+    if (!changed) return
+    root.history = next
+    root.saveHistory()
   }
 
   function planFor(name) {
@@ -442,7 +445,9 @@ BarWidget {
     }
     root.errorText = ""
     if (!root.write(result.text)) return false
-    root.forget([originalName, String(fields.Host || "").replace(/^\s+|\s+$/g, "")])
+    var patterns = String(fields.Host || "").replace(/^\s+|\s+$/g, "").split(/\s+/)
+    root.forget([originalName, patterns.join(" ")])
+    if (patterns.indexOf(originalName) < 0) root.forgetHistory([originalName])
     return true
   }
 
@@ -455,6 +460,7 @@ BarWidget {
     root.errorText = ""
     if (!root.write(result.text)) return false
     root.forget([name])
+    root.forgetHistory([name])
     return true
   }
 
@@ -636,7 +642,6 @@ BarWidget {
     resultsReadProc.running = false
     resultsWriteProc.running = false
     historyReadProc.running = false
-    legacyHistoryProc.running = false
     historyWriteProc.running = false
     recordingProc.running = false
     settingProc.running = false
@@ -779,18 +784,9 @@ BarWidget {
     onExited: root.applyHistory(historyOut.text, historyStatus.text)
   }
 
-  Process {
-    id: legacyHistoryProc
-    command: root.script("history.sh").concat(["list", root.legacyHistoryPath])
-    environment: root.trustedEnv
-    stdout: StdioCollector { id: legacyHistoryOut; waitForEnd: true }
-    stderr: StdioCollector { id: legacyHistoryStatus; waitForEnd: true }
-    onExited: root.applyLegacyHistory(legacyHistoryOut.text, legacyHistoryStatus.text)
-  }
-
   // A launch is recorded as a whole-file write: the in-memory list is already
-  // ordered, and the helper merges it with the store under a lock so two
-  // widgets cannot lose each other's launches.
+  // ordered, and it was merged with the store just before this write, so the
+  // file never contains a stale list.
   Process {
     id: historyWriteProc
     environment: root.trustedEnv
@@ -804,7 +800,7 @@ BarWidget {
     onExited: {
       var status = Diagnostics.parseIoStatus(historyWriteStatus.text)
       root.pendingHistory = ""
-      if (status.state === "ok" && root.historyDirty) Qt.callLater(root.saveHistory)
+      if (status.state === "ok" && root.historyDirty) Qt.callLater(root.loadHistory)
       else if (status.state !== "ok") root.historyDirty = true
     }
   }
@@ -872,7 +868,6 @@ BarWidget {
   Deadline { proc: resultsReadProc; what: "Reading the remembered results" }
   Deadline { proc: resultsWriteProc; what: "Saving the test results" }
   Deadline { proc: historyReadProc; what: "Reading the launch history" }
-  Deadline { proc: legacyHistoryProc; what: "Reading the old launch history" }
   Deadline { proc: historyWriteProc; what: "Saving the launch history" }
   Deadline { proc: recordingProc; what: "Checking for a screen recording" }
   Deadline { proc: settingProc; what: "Saving the setting" }

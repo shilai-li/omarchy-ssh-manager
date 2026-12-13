@@ -480,43 +480,13 @@ check("history.sh keeps launches at 0600 in a 0700 directory", () => {
   fs.rmSync(home, { recursive: true, force: true })
 })
 
-check("a history write merges instead of losing another launch", () => {
+check("a history write replaces the store with the list it was given", () => {
   const { home, file } = historyHome()
   runIo("history.sh", ["write", file], home, framed("H\t100\told\nH\t300\tkept\n"))
-  // A second writer that read the file before the first write landed.
-  const write = runIo("history.sh", ["write", file], home, framed("H\t200\tnew\nH\t400\tkept\n"))
+  const write = runIo("history.sh", ["write", file], home, framed("H\t400\tkept\nH\t200\tnew\n"))
   eq(write.status.state, "ok")
-  eq(fs.readFileSync(file, "utf8"), "H\t400\tkept\nH\t200\tnew\nH\t100\told\n",
-     "newest wins per alias, and neither writer's entry disappears")
-
-  fs.rmSync(home, { recursive: true, force: true })
-})
-
-check("history.sh keeps at most its ceiling, newest first", () => {
-  const { home, file } = historyHome()
-  const lines = []
-  for (let i = 0; i < 60; i++) lines.push("H\t" + (2000000000 - i) + "\thost" + i)
-  const write = runIo("history.sh", ["write", file], home, framed(lines.join("\n") + "\n"))
-  eq(write.status.state, "ok")
-  const stored = fs.readFileSync(file, "utf8").trim().split("\n")
-  eq(stored.length, 50)
-  eq(stored[0], "H\t2000000000\thost0")
-  eq(stored[49], "H\t1999999951\thost49")
-
-  fs.rmSync(home, { recursive: true, force: true })
-})
-
-check("history.sh drops a line it would not have written", () => {
-  const { home, file } = historyHome()
-  const write = runIo("history.sh", ["write", file], home, framed([
-    "H\t100\tgood",
-    "H\tnot-a-time\tbad",
-    "H\t100\thas space",
-    "not-a-record\t100\tbad",
-    "H\t100\t"
-  ].join("\n") + "\n"))
-  eq(write.status.state, "ok")
-  eq(fs.readFileSync(file, "utf8"), "H\t100\tgood\n")
+  eq(fs.readFileSync(file, "utf8"), "H\t400\tkept\nH\t200\tnew\n",
+     "the widget merged and ordered the store before writing it")
 
   fs.rmSync(home, { recursive: true, force: true })
 })

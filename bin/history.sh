@@ -4,21 +4,25 @@
 # the host list can put the last thing you went to at the top.
 #
 #   history.sh list <path>   the file's bytes on stdout, a status on stderr
-#   history.sh write <path>  merge the file with what arrives on stdin
+#   history.sh write <path>  replace it with what arrives on stdin
+#
+# Status records, one per line, tab-separated — on stderr for a read, so the
+# bytes on stdout stay exactly the file, and on stdout for a write:
+#   S <ok|missing|rejected>   what happened
+#   R <text>                  why, when it was refused
 #
 # The store is one line per launch, tab-separated:
 #   H <unix-seconds> <alias>
 # Alias last, like the remembered results, because it is the field that may
-# contain anything. Newest first, one entry per alias, at most
-# SSHM_MAX_HISTORY lines. The whole file is a preference used for sorting:
-# parseHistory re-validates every field on the way back in, and a name that is
-# not in the configuration is never connected to.
+# contain anything. Newest first, one entry per alias, at most 50. The list is
+# ordered and pruned in Diagnostics.js;
+# like the remembered results, this script's job is a guarded whole-file
+# write, and every read is re-validated by parseHistory on the way back in.
 #
-# A write is a transaction: the directory is checked and created 0700 one
-# level at a time, the old and new entries are merged under one lock, and the
-# result is staged at 0600 in the same directory and renamed into place. A
-# reader sees the old file or the new one, never a half-written one, and never
-# one readable by anyone else.
+# The file is still a list of hosts this user reaches, so it is written the
+# way the config is: the directory created 0700 one level at a time and
+# checked before every use, the contents staged at 0600 before they exist and
+# renamed into place, and every open gated by guard.sh first.
 #
 # A write arrives length-prefixed on stdin, for the same reason
 # config-write.sh takes it that way: the caller holds the pipe open for the
@@ -30,12 +34,8 @@ set -u
 mode=${1:-}
 path=${2:-}
 staging=""
-incoming=""
 
-cleanup() {
-  [ -n "$staging" ] && rm -f -- "$staging"
-  [ -n "$incoming" ] && rm -f -- "$incoming"
-}
+cleanup() { [ -n "$staging" ] && rm -f -- "$staging"; }
 trap cleanup EXIT
 
 # Reads report on stderr, writes on stdout; the rest is the same.
@@ -97,57 +97,23 @@ case $want in
 esac
 [ "$want" -le "$SSHM_MAX_HISTORY_BYTES" ] || reject "refusing to write more than $SSHM_MAX_HISTORY_BYTES bytes"
 
-incoming=$(mktemp -- "$dir/.history-incoming.XXXXXXXX") || reject "could not create a staging file in $dir"
-chmod 600 -- "$incoming" || reject "could not set the mode of the staging file"
-
-timeout "$SSHM_TOOL_SECONDS" head -c "$want" >"$incoming" || reject "the new contents did not arrive"
-got=$(stat -c '%s' -- "$incoming")
-[ "$got" = "$want" ] || reject "expected $want bytes, got $got"
-
-# One writer at a time, scoped to the lock file the other scripts use. Taken
-# only around the merge: a caller holding its end of the pipe open must not
-# keep the next widget out while it is still writing.
-if [ -n "${XDG_RUNTIME_DIR:-}" ] && command -v flock >/dev/null 2>&1 && sshm_check_dir "$XDG_RUNTIME_DIR"; then
-  exec 9>"$XDG_RUNTIME_DIR/ssh-manager.lock" 2>/dev/null || true
-  flock -w 5 9 2>/dev/null || true
-fi
-
-# Whatever sits at the name now has to be something this would have read; a
-# directory or a FIFO planted there is refused rather than renamed over.
-existing=""
-sshm_check_file "$path" "$SSHM_MAX_HISTORY_BYTES"
-case $? in
-  0) existing=$(sshm_run_bounded "$SSHM_TOOL_SECONDS" head -c "$SSHM_MAX_HISTORY_BYTES" -- "$path") || reject "could not read $path" ;;
-  2) ;;
-  *) reject "$sshm_reason" ;;
-esac
-
 staging=$(mktemp -- "$dir/.history.XXXXXXXX") || reject "could not create a staging file in $dir"
 chmod 600 -- "$staging" || reject "could not set the mode of the staging file"
 
-# Merge the old and the new under one lock. `sort` puts the newest launch
-# first, `awk` keeps the first line for each alias, and the ceiling is applied
-# last so a year of launches cannot grow the file without bound. The alias
-# field is last, so a name is never split on a tab or a colon.
-tab=$'\t'
-{
-  printf '%s\n' "$existing"
-  cat -- "$incoming"
-} | awk -F'\t' '
-  NF == 3 && $1 == "H" && $2 ~ /^[0-9]{1,12}$/ &&
-  $3 != "" && length($3) <= 256 && $3 !~ /[[:space:][:cntrl:]]/ { print }
-' | sort -s -t "$tab" -k2,2nr \
-  | awk -F'\t' '!seen[$3]++' \
-  | head -n "$SSHM_MAX_HISTORY" >"$staging" || reject "could not merge the store"
+timeout "$SSHM_TOOL_SECONDS" head -c "$want" >"$staging" || reject "the new contents did not arrive"
+got=$(stat -c '%s' -- "$staging")
+[ "$got" = "$want" ] || reject "expected $want bytes, got $got"
 
-# rename(2) replaces the entry itself, so a symlink that appeared at $path
-# since the check above is overwritten rather than followed.
+# Whatever sits at the name now has to be something this would have read; a
+# directory or a FIFO planted there is refused rather than renamed over.
 sshm_check_file "$path" "$SSHM_MAX_HISTORY_BYTES"
 case $? in
   0 | 2) ;;
   *) reject "$sshm_reason" ;;
 esac
 
+# rename(2) replaces the entry itself, so a symlink that appeared at $path
+# since the check above is overwritten rather than followed.
 mv -f -- "$staging" "$path" || reject "could not replace $path"
 staging=""
 
