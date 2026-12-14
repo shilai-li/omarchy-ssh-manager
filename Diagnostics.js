@@ -665,18 +665,151 @@ function hostBadge(host, probe) {
   return { state: state, text: "Error" }
 }
 
-// Concrete hosts in the order the files declare them, then the wildcard
-// blocks. A pattern is not somewhere to connect, but it is where a surprising
-// value usually comes from, so it belongs at the bottom of the list rather
-// than out of it.
-function orderHosts(hosts) {
+// ------------------------------------------------------- launch history
+
+// How many launches the store or the widget's own memory may hold. The file
+// helper enforces the same number; this is the widget-side ceiling so the
+// in-memory list and store cannot drift.
+var HISTORY_LIMIT = 50
+
+// The launch-history store: one line per launch, newest first,
+//   H <unix-seconds> <alias>
+// Alias last, like the remembered results, because it is the field that may
+// contain anything. The file is a preference used for sorting, never a launch
+// vector: a name that is not in the configuration is ignored, and a poison
+// value must cost nothing but the ordering it bought.
+function parseHistory(text) {
+  var raw = trim(text || "")
+  if (raw === "") return []
+
+  var entries = []
+  var lines = raw.split("\n")
+  for (var l = 0; l < lines.length; l++) {
+    var fields = lines[l].split("\t")
+    if (fields.length !== 3 || fields[0] !== "H") continue
+    if (!/^[0-9]{1,12}$/.test(fields[1])) continue
+    entries.push({ name: fields[2], ts: Number(fields[1]) })
+  }
+  return normalizeHistory(entries)
+}
+
+// Newest first, one entry per alias. A store written by an older version is
+// sorted here rather than trusted line by line.
+function normalizeHistory(entries) {
+  var now = Math.floor(Date.now() / 1000)
+  var best = {}
+  var order = []
+
+  for (var i = 0; i < (entries || []).length; i++) {
+    var entry = entries[i]
+    if (!entry) continue
+    var name = entry.name
+    var ts = entry.ts
+    if (!validAlias(name)) continue
+    if (typeof ts !== "number" || !isFinite(ts)) continue
+    if (ts < 0 || ts > now + 86400) continue
+    ts = Math.floor(ts)
+    var key = ":" + name
+    if (best[key] === undefined) {
+      best[key] = { ts: ts, at: i }
+      order.push(key)
+    } else if (ts > best[key].ts) {
+      best[key].ts = ts
+    }
+  }
+
+  order.sort(function(a, b) {
+    if (best[a].ts !== best[b].ts) return best[b].ts - best[a].ts
+    return best[a].at - best[b].at
+  })
+
+  var out = []
+  for (var j = 0; j < order.length && out.length < HISTORY_LIMIT; j++) {
+    var key = order[j]
+    out.push({ name: key.slice(1), ts: best[key].ts })
+  }
+  return out
+}
+
+function mergeHistory(first, second) {
+  return normalizeHistory((first || []).concat(second || []))
+}
+
+// A name → timestamp map for the list to sort by. Keys carry the same `:`
+// prefix the rest of the file uses, so an alias called `constructor` cannot
+// collide with an Object.prototype member.
+function historyMap(history) {
+  var map = {}
+  var entries = normalizeHistory(history)
+  for (var i = 0; i < entries.length; i++) map[":" + entries[i].name] = entries[i].ts
+  return map
+}
+
+function historyAt(map, name) {
+  return map ? map[":" + name] : undefined
+}
+
+// A launch puts its alias at the front immediately, so the next open of the
+// panel is already ordered even before the store write lands.
+function recordLaunch(history, name, ts) {
+  if (!validAlias(name) || typeof ts !== "number" || !isFinite(ts)) return normalizeHistory(history)
+  var out = [{ name: name, ts: Math.floor(ts) }]
+  for (var i = 0; i < (history || []).length; i++) {
+    var entry = history[i]
+    if (!entry || entry.name === name) continue
+    if (!validAlias(entry.name) || typeof entry.ts !== "number" || !isFinite(entry.ts)) continue
+    out.push({ name: entry.name, ts: Math.floor(entry.ts) })
+    if (out.length >= HISTORY_LIMIT) break
+  }
+  return out
+}
+
+// Only the aliases in the config right now are kept, so a removed or renamed
+// host is not remembered on its behalf — unless the config could not be read,
+// in which case an empty list says nothing and pruning by it would wipe the
+// whole store.
+function serializeHistory(history, aliases) {
+  var keep = null
+  if (aliases) {
+    keep = {}
+    for (var a = 0; a < aliases.length; a++) keep[":" + aliases[a]] = true
+  }
+  var entries = normalizeHistory(history)
+  var lines = []
+  for (var i = 0; i < entries.length; i++) {
+    if (keep && !keep[":" + entries[i].name]) continue
+    lines.push(["H", entries[i].ts, entries[i].name].join("\t"))
+  }
+  return lines.length > 0 ? lines.join("\n") + "\n" : ""
+}
+
+// Concrete hosts, newest launch first — a host that was launched yesterday
+// sorts above one that was not launched at all, and one launched ten minutes
+// ago sorts above both. The ones nobody launched keep the order the config
+// declares them in, which is the order ssh reads them. The wildcard blocks
+// stay at the bottom, as they always were.
+function orderHosts(hosts, recency) {
+  var rec = recency || {}
   var concrete = []
   var patterns = []
   for (var i = 0; i < (hosts || []).length; i++) {
-    if (hosts[i].wildcard) patterns.push(hosts[i])
-    else concrete.push(hosts[i])
+    if (hosts[i].wildcard) patterns.push({ host: hosts[i], at: i })
+    else concrete.push({ host: hosts[i], at: i })
   }
-  return concrete.concat(patterns)
+  concrete.sort(function(a, b) {
+    var at = historyAt(rec, a.host.name)
+    var bt = historyAt(rec, b.host.name)
+    var ah = typeof at === "number"
+    var bh = typeof bt === "number"
+    if (ah && !bh) return -1
+    if (!ah && bh) return 1
+    if (ah && bh && at !== bt) return bt - at
+    return a.at - b.at
+  })
+  var out = []
+  for (var j = 0; j < concrete.length; j++) out.push(concrete[j].host)
+  for (var k = 0; k < patterns.length; k++) out.push(patterns[k].host)
+  return out
 }
 
 // Substring matching over the name, the hostname and the user — the three
@@ -752,6 +885,15 @@ if (typeof module !== "undefined" && module.exports) {
     parseResults: parseResults,
     ageText: ageText,
     RESULT_MAX_AGE: RESULT_MAX_AGE,
+    HISTORY_LIMIT: HISTORY_LIMIT,
+    parseHistory: parseHistory,
+    normalizeHistory: normalizeHistory,
+    mergeHistory: mergeHistory,
+    historyMap: historyMap,
+    historyAt: historyAt,
+    recordLaunch: recordLaunch,
+    serializeHistory: serializeHistory,
+
     orderHosts: orderHosts,
     filterHosts: filterHosts,
     clampIndex: clampIndex,

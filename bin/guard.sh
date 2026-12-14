@@ -44,6 +44,7 @@ readonly SSHM_MAX_RECORDS=1024            # `ssh -G` lines, or error lines
 readonly SSHM_MAX_IDENTITIES=64           # identity files one host may name
 readonly SSHM_MAX_MESSAGE_BYTES=4096      # one message quoted back from ssh
 readonly SSHM_MAX_PASTE_BYTES=4096        # one paste into an editor field
+readonly SSHM_MAX_HISTORY_BYTES=65536     # the launch-history store, before it is read
 readonly SSHM_TOOL_SECONDS=5              # one local helper (ssh-keygen…)
 readonly SSHM_SSH_SECONDS=20              # one authentication attempt
 readonly SSHM_TCP_SECONDS=4               # one TCP connect

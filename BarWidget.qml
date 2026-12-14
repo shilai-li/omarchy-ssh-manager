@@ -11,8 +11,9 @@ import "Diagnostics.js" as Diagnostics
 // Everything this plugin knows comes from the system ssh client: `ssh -G` for
 // the effective configuration, `ssh -o BatchMode=yes` for authentication,
 // `ssh-add -l` for the agent. No SSH is implemented here, no credential is
-// ever read, and the only files written are the user's own ~/.ssh/config and
-// the last test result of each host, kept so a restart does not forget them.
+// ever read, and the only files written are the user's own ~/.ssh/config, the
+// last test result of each host, and the launch history that puts the host you
+// used last at the top of the list.
 //
 // Panel.qml, Details.qml and Editor.qml are read-outs of this widget and call
 // back into it, so a two-monitor desktop cannot end up with two disagreeing
@@ -47,6 +48,17 @@ BarWidget {
     if (state.charAt(0) !== "/") state = root.home + "/.local/state"
     return state + "/shilai_li.ssh-manager/results"
   }
+
+  // Where launches are remembered, next to the test results, so the list can
+  // start with the host that was used last.
+  readonly property string historyPath: {
+    var state = Quickshell.env("XDG_STATE_HOME") || ""
+    if (state.charAt(0) !== "/") state = root.home + "/.local/state"
+    return state + "/shilai_li.ssh-manager/history"
+  }
+
+  property var history: []
+  readonly property var recencyByName: Diagnostics.historyMap(root.history)
 
   // The scripts ship next to this file. Deriving the directory from the QML
   // URL keeps the plugin working wherever it is installed, rather than
@@ -348,6 +360,71 @@ BarWidget {
     root.saveResults()
   }
 
+  // ---- Launch history. Read when the widget starts and again whenever the
+  //      panel opens, so a launch on another monitor is picked up; written
+  //      after every launch. The store can only reorder a list, never launch
+  //      or edit anything.
+  property bool historyLoaded: false
+  property bool historyDirty: false
+  property string pendingHistory: ""
+
+  function loadHistory() {
+    if (historyReadProc.running || historyWriteProc.running) return
+    historyReadProc.running = true
+  }
+
+  // A launch this session already recorded is newer than anything on disk, so
+  // merging keeps both and lets the newer timestamp win for the same alias.
+  function applyHistory(text, statusText) {
+    var status = Diagnostics.parseIoStatus(statusText)
+    if (status.state === "ok") {
+      root.history = Diagnostics.mergeHistory(root.history, Diagnostics.parseHistory(text))
+    }
+    root.historyLoaded = true
+    if (root.historyDirty) root.saveHistory()
+  }
+
+  function recordHistory(name) {
+    root.history = Diagnostics.recordLaunch(root.history, name, Math.floor(Date.now() / 1000))
+    // Read the store again before overwriting it, so a launch from another
+    // bar surface that landed since this panel opened is kept. The read
+    // merges, then the dirty flag saves the result.
+    root.historyDirty = true
+    root.loadHistory()
+  }
+
+  function saveHistory() {
+    if (!root.historyLoaded || historyWriteProc.running) {
+      root.historyDirty = true
+      return
+    }
+    root.historyDirty = false
+    // Like the remembered test results, only hosts that are still in the
+    // config are kept. A config that could not be read says nothing, so it
+    // must not prune the store.
+    var aliases = null
+    if (root.configState === "ok" || root.configState === "missing") {
+      aliases = []
+      for (var i = 0; i < root.hosts.length; i++) if (!root.hosts[i].wildcard) aliases.push(root.hosts[i].name)
+    }
+    root.pendingHistory = Diagnostics.serializeHistory(root.history, aliases)
+    historyWriteProc.command = root.script("history.sh").concat(["write", root.historyPath])
+    historyWriteProc.running = true
+  }
+
+  // A renamed or removed host no longer has launches under its old name.
+  function forgetHistory(names) {
+    var next = []
+    var changed = false
+    for (var i = 0; i < root.history.length; i++) {
+      if (names.indexOf(root.history[i].name) >= 0) { changed = true; continue }
+      next.push(root.history[i])
+    }
+    if (!changed) return
+    root.history = next
+    root.saveHistory()
+  }
+
   function planFor(name) {
     var host = root.hostByName(name)
     return Diagnostics.identityPlan(root.effectiveFor(name), root.agent,
@@ -368,7 +445,9 @@ BarWidget {
     }
     root.errorText = ""
     if (!root.write(result.text)) return false
-    root.forget([originalName, String(fields.Host || "").replace(/^\s+|\s+$/g, "")])
+    var patterns = String(fields.Host || "").replace(/^\s+|\s+$/g, "").split(/\s+/)
+    root.forget([originalName, patterns.join(" ")])
+    if (patterns.indexOf(originalName) < 0) root.forgetHistory([originalName])
     return true
   }
 
@@ -381,6 +460,7 @@ BarWidget {
     root.errorText = ""
     if (!root.write(result.text)) return false
     root.forget([name])
+    root.forgetHistory([name])
     return true
   }
 
@@ -446,6 +526,7 @@ BarWidget {
     var alias = root.knownAlias(name)
     if (alias === "") return false
     Quickshell.execDetached([root.shellBin, "-c", root.launchScript, "ssh-manager", alias])
+    root.recordHistory(alias)
     return true
   }
 
@@ -542,6 +623,7 @@ BarWidget {
   Component.onCompleted: {
     root.refresh()
     resultsReadProc.running = true
+    historyReadProc.running = true
     root.applyStartHidden()
     if (root.hideWhileRecording) root.checkRecording()
   }
@@ -559,6 +641,8 @@ BarWidget {
     probeProc.running = false
     resultsReadProc.running = false
     resultsWriteProc.running = false
+    historyReadProc.running = false
+    historyWriteProc.running = false
     recordingProc.running = false
     settingProc.running = false
     pasteProc.running = false
@@ -691,6 +775,36 @@ BarWidget {
     }
   }
 
+  Process {
+    id: historyReadProc
+    command: root.script("history.sh").concat(["list", root.historyPath])
+    environment: root.trustedEnv
+    stdout: StdioCollector { id: historyOut; waitForEnd: true }
+    stderr: StdioCollector { id: historyStatus; waitForEnd: true }
+    onExited: root.applyHistory(historyOut.text, historyStatus.text)
+  }
+
+  // A launch is recorded as a whole-file write: the in-memory list is already
+  // ordered, and it was merged with the store just before this write, so the
+  // file never contains a stale list.
+  Process {
+    id: historyWriteProc
+    environment: root.trustedEnv
+    stdinEnabled: true
+    stdout: StdioCollector { id: historyWriteStatus; waitForEnd: true }
+    onStarted: {
+      var text = root.pendingHistory
+      historyWriteProc.write(String(SshConfig.utf8Length(text)) + "\n")
+      historyWriteProc.write(text)
+    }
+    onExited: {
+      var status = Diagnostics.parseIoStatus(historyWriteStatus.text)
+      root.pendingHistory = ""
+      if (status.state === "ok" && root.historyDirty) Qt.callLater(root.loadHistory)
+      else if (status.state !== "ok") root.historyDirty = true
+    }
+  }
+
   Timer {
     interval: 30000
     repeat: true
@@ -753,6 +867,8 @@ BarWidget {
   Deadline { proc: probeProc; what: "Testing the host" }
   Deadline { proc: resultsReadProc; what: "Reading the remembered results" }
   Deadline { proc: resultsWriteProc; what: "Saving the test results" }
+  Deadline { proc: historyReadProc; what: "Reading the launch history" }
+  Deadline { proc: historyWriteProc; what: "Saving the launch history" }
   Deadline { proc: recordingProc; what: "Checking for a screen recording" }
   Deadline { proc: settingProc; what: "Saving the setting" }
   Deadline { proc: pasteProc; what: "Reading the clipboard" }

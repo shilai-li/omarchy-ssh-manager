@@ -57,6 +57,10 @@ Panel {
   property string view: "list"
   property string filterText: ""
   property int selectedIndex: 0
+  // The host the cursor is on, so a reorder under an open panel (a launch on
+  // another monitor, say) keeps the cursor on the same host instead of
+  // handing the next key to whichever host happened to take that index.
+  property string cursorName: ""
   property bool cursorActive: true
   // What the confirmation dialog is asking about, if anything: { kind, name }.
   // Two things raise it, and they are the two things that are not undoable.
@@ -77,7 +81,7 @@ Panel {
       detail: "Hide them every time the shell starts" }
   ]
 
-  readonly property var ordered: Diagnostics.orderHosts(hosts)
+  readonly property var ordered: Diagnostics.orderHosts(hosts, host ? host.recencyByName : null)
   readonly property var rows: Diagnostics.filterHosts(ordered, filterText, hidden)
 
   // A host's number is its place in the whole list, so "host 3" stays host 3
@@ -209,10 +213,21 @@ Panel {
     root.showList()
     root.filterText = ""
     root.cursorActive = true
-    if (root.host) root.host.refresh()
+    // The list is ordered by launch recency, so row zero is the host used
+    // last. Reload first in case another monitor recorded a launch; the
+    // cursor stays on zero as the rows reorder.
+    root.selectedIndex = 0
+    root.cursorName = ""
+    if (root.host) {
+      root.host.refresh()
+      root.host.loadHistory()
+    }
     root.controller.show()
     Qt.callLater(function() {
-      if (root.opened) root.setCenterHoverRevealSuppressed(true)
+      if (root.opened) {
+        root.setCenterHoverRevealSuppressed(true)
+        root.ensureVisible()
+      }
     })
   }
 
@@ -330,6 +345,7 @@ Panel {
     for (var i = 0; i < root.rows.length; i++) {
       if (root.rows[i].name === name) {
         root.selectedIndex = i
+        root.cursorName = root.currentName
         root.ensureVisible()
         return
       }
@@ -401,6 +417,7 @@ Panel {
     root.disarmPointer()
     root.filterText = text
     root.selectedIndex = 0
+    root.cursorName = ""
     root.cursorActive = true
     Qt.callLater(root.ensureVisible)
   }
@@ -410,6 +427,7 @@ Panel {
     root.disarmPointer()
     root.cursorActive = true
     root.selectedIndex = Diagnostics.moveIndex(root.selectedIndex, delta, root.rows.length)
+    root.cursorName = root.currentName
     root.ensureVisible()
   }
 
@@ -425,6 +443,7 @@ Panel {
     if (!pointerGate.moved(item, mouse)) return
     root.cursorActive = true
     root.selectedIndex = index
+    root.cursorName = root.currentName
   }
 
   PointerMoveGate {
@@ -455,7 +474,20 @@ Panel {
       listScroll.contentY = Math.min(listScroll.contentHeight - listScroll.height, bottom - listScroll.height + Style.space(8))
   }
 
-  onRowsChanged: root.selectedIndex = Diagnostics.clampIndex(root.selectedIndex, root.rows.length)
+  onRowsChanged: {
+    if (root.cursorName !== "") {
+      for (var i = 0; i < root.rows.length; i++) {
+        if (root.rows[i].name === root.cursorName) {
+          root.selectedIndex = i
+          Qt.callLater(root.ensureVisible)
+          return
+        }
+      }
+      root.cursorName = ""
+    }
+    root.selectedIndex = Diagnostics.clampIndex(root.selectedIndex, root.rows.length)
+    Qt.callLater(root.ensureVisible)
+  }
 
   // ---- Keys. One handler, three views. Anything not claimed here falls
   //      through to whatever has focus, which is how the editor's text fields
@@ -704,6 +736,7 @@ Panel {
 
       onClicked: function(mouse) {
         root.selectedIndex = row.rowIndex
+        root.cursorName = root.currentName
         if (mouse.button === Qt.RightButton) root.showDetails()
         else if (root.connectable) root.connectCurrent()
         else root.showDetails()
@@ -759,9 +792,17 @@ Panel {
       }
       Label {
         width: parent.width
-        text: row.pattern ? "Applies to every host it matches"
-          : root.hidden ? Diagnostics.MASKED_TARGET
-          : Diagnostics.plainLabel(Diagnostics.hostSubtitle(row.entry), 120)
+        text: {
+          if (!row.entry) return ""
+          if (row.pattern) return "Applies to every host it matches"
+          var base = root.hidden ? Diagnostics.MASKED_TARGET
+            : Diagnostics.plainLabel(Diagnostics.hostSubtitle(row.entry), 120)
+          var rec = root.host ? Diagnostics.historyAt(root.host.recencyByName, row.entry.name) : undefined
+          if (rec === undefined) return base
+          var age = Diagnostics.ageText(rec, root.now)
+          var used = age === "" ? "used just now" : "used " + age
+          return base === "" ? used : base + " · " + used
+        }
         color: root.hidden && !row.pattern ? Qt.darker(root.contentForeground, 2.0) : root.dim
         font.pixelSize: Style.font.bodySmall
         font.letterSpacing: root.hidden && !row.pattern ? 1 : 0

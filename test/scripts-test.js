@@ -456,6 +456,98 @@ check("results.sh will not read or write past its ceiling", () => {
   fs.rmSync(home, { recursive: true, force: true })
 })
 
+// ------------------------------------------------------------ history.sh
+
+function historyHome() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ssh-manager-test-"))
+  fs.mkdirSync(path.join(home, ".local", "state"), { recursive: true, mode: 0o755 })
+  return { home, file: path.join(home, ".local", "state", "ssh-manager", "history") }
+}
+
+check("history.sh keeps launches at 0600 in a 0700 directory", () => {
+  const { home, file } = historyHome()
+  const text = "H\t1760000000\tweb1\nH\t1759990000\tweb2\n"
+
+  const write = runIo("history.sh", ["write", file], home, framed(text))
+  eq(write.status.state, "ok")
+  eq(fs.statSync(path.dirname(file)).mode & 0o777, 0o700)
+  eq(fs.statSync(file).mode & 0o777, 0o600)
+
+  const read = runIo("history.sh", ["list", file], home)
+  eq(read.status.state, "ok")
+  eq(read.out, text, "byte for byte, newest first")
+
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
+check("a history write replaces the store with the list it was given", () => {
+  const { home, file } = historyHome()
+  runIo("history.sh", ["write", file], home, framed("H\t100\told\nH\t300\tkept\n"))
+  const write = runIo("history.sh", ["write", file], home, framed("H\t400\tkept\nH\t200\tnew\n"))
+  eq(write.status.state, "ok")
+  eq(fs.readFileSync(file, "utf8"), "H\t400\tkept\nH\t200\tnew\n",
+     "the widget merged and ordered the store before writing it")
+
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
+check("nothing launched yet is a state, not a failure", () => {
+  const { home, file } = historyHome()
+  const read = runIo("history.sh", ["list", file], home)
+  eq(read.status.state, "missing")
+  eq(read.out, "")
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
+check("history.sh neither reads nor writes through a symlink", () => {
+  const { home, file } = historyHome()
+  fs.mkdirSync(path.dirname(file), { mode: 0o700 })
+  const target = path.join(home, "target")
+  fs.writeFileSync(target, "H\t100\tplanted\n")
+  fs.symlinkSync(target, file)
+
+  const read = runIo("history.sh", ["list", file], home)
+  eq(read.status.state, "rejected")
+  eq(read.out, "", "nothing of the target leaks out")
+
+  const write = runIo("history.sh", ["write", file], home, framed("H\t200\tmine\n"))
+  eq(write.status.state, "rejected")
+  eq(fs.readFileSync(target, "utf8"), "H\t100\tplanted\n", "the file it pointed at is untouched")
+
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
+check("history.sh refuses a directory it does not own outright", () => {
+  const { home, file } = historyHome()
+  fs.mkdirSync(path.dirname(file), { mode: 0o777 })
+  fs.chmodSync(path.dirname(file), 0o777)
+  const write = runIo("history.sh", ["write", file], home, framed("H\t100\tmine\n"))
+  eq(write.status.state, "rejected")
+  ok(!fs.existsSync(file))
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
+check("history.sh will not read or write past its ceiling", () => {
+  const { home, file } = historyHome()
+  fs.mkdirSync(path.dirname(file), { mode: 0o700 })
+  fs.writeFileSync(file, "x".repeat(128 * 1024), { mode: 0o600 })
+  eq(runIo("history.sh", ["list", file], home).status.state, "rejected")
+
+  const write = runIo("history.sh", ["write", file], home, (1024 * 1024) + "\n")
+  eq(write.status.state, "rejected")
+  eq(fs.readdirSync(path.dirname(file)).filter(n => n.indexOf(".history") === 0), [],
+     "no staging file survives a refusal")
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
+check("history.sh refuses a write that is not framed", () => {
+  const { home, file } = historyHome()
+  const write = runIo("history.sh", ["write", file], home, "")
+  eq(write.status.state, "rejected")
+  ok(!fs.existsSync(file))
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
 // ---------------------------------------------------------- recording.sh
 
 check("recording.sh answers yes, no or unknown, and nothing else", () => {
