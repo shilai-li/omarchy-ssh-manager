@@ -81,7 +81,10 @@ Panel {
       detail: "Hide them every time the shell starts" }
   ]
 
-  readonly property var ordered: Diagnostics.orderHosts(hosts, host ? host.recencyByName : null)
+  readonly property var ordered: Diagnostics.orderHosts(
+    hosts,
+    host ? host.recencyByName : null,
+    host ? host.probes : null)
   readonly property var rows: Diagnostics.filterHosts(ordered, filterText, hidden)
 
   // A host's number is its place in the whole list, so "host 3" stays host 3
@@ -215,9 +218,11 @@ Panel {
     root.cursorActive = true
     // The list is ordered by launch recency, so row zero is the host used
     // last. Reload first in case another monitor recorded a launch; the
-    // cursor stays on zero as the rows reorder.
+    // cursor stays on zero as the rows reorder, and the scroll starts at the
+    // top so the HOSTS heading is visible too.
     root.selectedIndex = 0
     root.cursorName = ""
+    listScroll.contentY = 0
     if (root.host) {
       root.host.refresh()
       root.host.loadHistory()
@@ -226,7 +231,8 @@ Panel {
     Qt.callLater(function() {
       if (root.opened) {
         root.setCenterHoverRevealSuppressed(true)
-        root.ensureVisible()
+        if (root.selectedIndex === 0) listScroll.contentY = 0
+        else root.ensureVisible()
       }
     })
   }
@@ -294,6 +300,10 @@ Panel {
 
   function showDetails() {
     if (!root.currentHost) return
+    // Lock the cursor to this host even if the user arrived at row zero
+    // directly after opening, so a background reorder never flips Details to
+    // a different host.
+    root.cursorName = root.currentName
     root.view = "details"
     detailScroll.contentY = 0
     // `ssh -G` is offline and instant, so the details view asks for it on
@@ -415,9 +425,10 @@ Panel {
 
   function setFilter(text) {
     root.disarmPointer()
+    root.cursorName = ""
     root.filterText = text
     root.selectedIndex = 0
-    root.cursorName = ""
+    root.cursorName = root.currentName
     root.cursorActive = true
     Qt.callLater(root.ensureVisible)
   }
@@ -795,8 +806,8 @@ Panel {
         text: {
           if (!row.entry) return ""
           if (row.pattern) return "Applies to every host it matches"
-          var base = root.hidden ? Diagnostics.MASKED_TARGET
-            : Diagnostics.plainLabel(Diagnostics.hostSubtitle(row.entry), 120)
+          if (root.hidden) return Diagnostics.MASKED_TARGET
+          var base = Diagnostics.plainLabel(Diagnostics.hostSubtitle(row.entry), 120)
           var rec = root.host ? Diagnostics.historyAt(root.host.recencyByName, row.entry.name) : undefined
           if (rec === undefined) return base
           var age = Diagnostics.ageText(rec, root.now)

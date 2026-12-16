@@ -461,7 +461,7 @@ check("results.sh will not read or write past its ceiling", () => {
 function historyHome() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ssh-manager-test-"))
   fs.mkdirSync(path.join(home, ".local", "state"), { recursive: true, mode: 0o755 })
-  return { home, file: path.join(home, ".local", "state", "ssh-manager", "history") }
+  return { home, file: path.join(home, ".local", "state", "shilai_li.ssh-manager", "history") }
 }
 
 check("history.sh keeps launches at 0600 in a 0700 directory", () => {
@@ -473,7 +473,7 @@ check("history.sh keeps launches at 0600 in a 0700 directory", () => {
   eq(fs.statSync(path.dirname(file)).mode & 0o777, 0o700)
   eq(fs.statSync(file).mode & 0o777, 0o600)
 
-  const read = runIo("history.sh", ["list", file], home)
+  const read = runIo("history.sh", ["read", file], home)
   eq(read.status.state, "ok")
   eq(read.out, text, "byte for byte, newest first")
 
@@ -493,7 +493,7 @@ check("a history write replaces the store with the list it was given", () => {
 
 check("nothing launched yet is a state, not a failure", () => {
   const { home, file } = historyHome()
-  const read = runIo("history.sh", ["list", file], home)
+  const read = runIo("history.sh", ["read", file], home)
   eq(read.status.state, "missing")
   eq(read.out, "")
   fs.rmSync(home, { recursive: true, force: true })
@@ -506,7 +506,7 @@ check("history.sh neither reads nor writes through a symlink", () => {
   fs.writeFileSync(target, "H\t100\tplanted\n")
   fs.symlinkSync(target, file)
 
-  const read = runIo("history.sh", ["list", file], home)
+  const read = runIo("history.sh", ["read", file], home)
   eq(read.status.state, "rejected")
   eq(read.out, "", "nothing of the target leaks out")
 
@@ -531,7 +531,7 @@ check("history.sh will not read or write past its ceiling", () => {
   const { home, file } = historyHome()
   fs.mkdirSync(path.dirname(file), { mode: 0o700 })
   fs.writeFileSync(file, "x".repeat(128 * 1024), { mode: 0o600 })
-  eq(runIo("history.sh", ["list", file], home).status.state, "rejected")
+  eq(runIo("history.sh", ["read", file], home).status.state, "rejected")
 
   const write = runIo("history.sh", ["write", file], home, (1024 * 1024) + "\n")
   eq(write.status.state, "rejected")

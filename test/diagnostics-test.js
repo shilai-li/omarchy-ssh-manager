@@ -445,36 +445,72 @@ check("a paste is one line, without the characters that disguise it", () => {
 
 // ------------------------------------------------------- launch history
 
-const NOW = Math.floor(Date.now() / 1000)
+const NOW = 1760000000
 
 check("a launched host sorts above the rest, newest first", () => {
   const hosts = [{ name: "b" }, { name: "a" }, { name: "c" }]
-  eq(D.orderHosts(hosts, D.historyMap([{ name: "c", ts: 100 }, { name: "b", ts: 200 }])).map(h => h.name),
+  eq(D.orderHosts(hosts, D.historyMap([{ name: "c", ts: 100 }, { name: "b", ts: 200 }], NOW)).map(h => h.name),
      ["b", "c", "a"])
-  eq(D.orderHosts(hosts, D.historyMap([{ name: "a", ts: 5 }])).map(h => h.name),
+  eq(D.orderHosts(hosts, D.historyMap([{ name: "a", ts: 5 }], NOW)).map(h => h.name),
      ["a", "b", "c"], "used first, the rest keep config order")
   eq(D.orderHosts(hosts).map(h => h.name), ["b", "a", "c"], "nothing used, config order")
   eq(D.orderHosts([{ name: "z" }, { name: "a" }, { name: "m" }]).map(h => h.name),
      ["z", "a", "m"], "the fallback is the order ssh reads")
   eq(D.orderHosts([{ name: "*", wildcard: true }, { name: "b" }, { name: "a" }],
-                  D.historyMap([{ name: "b", ts: 9 }])).map(h => h.name),
+                  D.historyMap([{ name: "b", ts: 9 }], NOW)).map(h => h.name),
      ["b", "a", "*"])
 })
 
+check("same-second launches keep launch order over config order", () => {
+  const hosts = [{ name: "alpha" }, { name: "beta" }]
+  let history = []
+  history = D.recordLaunch(history, "alpha", NOW)
+  history = D.recordLaunch(history, "beta", NOW)
+  eq(D.orderHosts(hosts, D.historyMap(history, NOW)).map(h => h.name),
+     ["beta", "alpha"], "the second launch within the same second wins")
+})
+
+check("unreachable hosts sink below reachable and untested hosts, above patterns", () => {
+  const hosts = [
+    { name: "dead-recent" },
+    { name: "live-old" },
+    { name: "untested" },
+    { name: "auth-err" },
+    { name: "dead-never" },
+    { name: "*", wildcard: true }
+  ]
+  const recency = D.historyMap([
+    { name: "dead-recent", ts: NOW },
+    { name: "live-old", ts: NOW - 60 }
+  ], NOW)
+  const probes = {
+    ":dead-recent": { tested: true, tcp: "fail", auth: "unreachable" },
+    ":live-old": { tested: true, tcp: "ok", auth: "ok" },
+    ":auth-err": { tested: true, tcp: "ok", auth: "error" },
+    ":dead-never": { tested: true, tcp: "fail", auth: "unreachable" }
+  }
+  eq(D.orderHosts(hosts, recency, probes).map(h => h.name),
+     ["live-old", "untested", "auth-err", "dead-recent", "dead-never", "*"])
+})
+
 check("a history entry is told from a poison value", () => {
-  eq(D.parseHistory(""), [])
-  eq(D.parseHistory("not a store"), [])
-  eq(D.parseHistory("null"), [])
-  eq(D.parseHistory("H\t100\tok-host\n").map(e => e.name), ["ok-host"], "the line store reads")
-  eq(D.parseHistory("H\tnot-a-time\tok-host\n"), [])
-  eq(D.parseHistory("H\t100\tbad name\n"), [])
-  eq(D.parseHistory("H\t100\tok-host\textra\n"), [])
+  eq(D.parseHistory("", NOW), [])
+  eq(D.parseHistory("not a store", NOW), [])
+  eq(D.parseHistory("null", NOW), [])
+  eq(D.parseHistory("H\t100\tok-host\n", NOW).map(e => e.name), ["ok-host"], "the line store reads")
+  eq(D.parseHistory("H\t0\tzero-time\n", NOW), [], "timestamp 0 is rejected rather than shown as just now")
+  eq(D.parseHistory("H\t" + (NOW + 300) + "\tskew\n", NOW).map(e => e.name), ["skew"], "small clock skew survives")
+  eq(D.parseHistory("H\t" + (NOW + 301) + "\tfuture\n", NOW), [], "far-future timestamps cannot pin a host to the top")
+  eq(D.parseHistory("H\tnot-a-time\tok-host\n", NOW), [])
+  eq(D.parseHistory("H\t100\tbad name\n", NOW), [])
+  eq(D.parseHistory("H\t100\tok-host\textra\n", NOW), [])
+  eq(D.recordLaunch([], "zero", 0), [], "recordLaunch also ignores non-positive timestamps")
 })
 
 check("only hosts still in the config are written back", () => {
   const history = [{ name: "kept", ts: NOW }, { name: "gone", ts: NOW - 10 }]
-  eq(D.serializeHistory(history, ["kept"]), "H\t" + NOW + "\tkept\n")
-  eq(D.serializeHistory(history), "H\t" + NOW + "\tkept\nH\t" + (NOW - 10) + "\tgone\n",
+  eq(D.serializeHistory(history, ["kept"], NOW), "H\t" + NOW + "\tkept\n")
+  eq(D.serializeHistory(history, null, NOW), "H\t" + NOW + "\tkept\nH\t" + (NOW - 10) + "\tgone\n",
      "a config that could not be read prunes nothing")
 })
 
@@ -482,14 +518,14 @@ check("history is newest first, once per alias, and capped", () => {
   const entries = []
   for (let i = 0; i < D.HISTORY_LIMIT + 5; i++) entries.push({ name: "h" + i, ts: NOW - i })
   entries.push({ name: "h3", ts: NOW + 1 })
-  const parsed = D.parseHistory(D.serializeHistory(entries))
+  const parsed = D.parseHistory(D.serializeHistory(entries, null, NOW), NOW)
   eq(parsed.length, D.HISTORY_LIMIT)
   eq(parsed[0].name, "h3", "a re-launch moves a host to the front")
   eq(parsed.filter(e => e.name === "h3").length, 1, "and only once")
 })
 
 check("a history map survives names that are Object.prototype members", () => {
-  const map = D.historyMap([{ name: "constructor", ts: 100 }, { name: "toString", ts: 200 }])
+  const map = D.historyMap([{ name: "constructor", ts: 100 }, { name: "toString", ts: 200 }], NOW)
   eq(D.historyAt(map, "constructor"), 100)
   eq(D.historyAt(map, "toString"), 200)
   eq(D.historyAt(map, "valueOf"), undefined)
@@ -502,8 +538,8 @@ check("a launch is recorded without waiting for the store", () => {
   history = D.recordLaunch(history, "alpha", NOW)
   history = D.recordLaunch(history, "beta", NOW)
   eq(history.map(e => e.name), ["beta", "alpha"], "the newest launch is first, once")
-  eq(D.serializeHistory(history), "H\t" + NOW + "\tbeta\nH\t" + NOW + "\talpha\n")
-  eq(D.mergeHistory(history, [{ name: "gamma", ts: NOW - 10 }]).map(e => e.name),
+  eq(D.serializeHistory(history, null, NOW), "H\t" + NOW + "\tbeta\nH\t" + NOW + "\talpha\n")
+  eq(D.mergeHistory(history, [{ name: "gamma", ts: NOW - 10 }], NOW).map(e => e.name),
      ["beta", "alpha", "gamma"])
 })
 

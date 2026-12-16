@@ -361,44 +361,80 @@ BarWidget {
   }
 
   // ---- Launch history. Read when the widget starts and again whenever the
-  //      panel opens, so a launch on another monitor is picked up; written
-  //      after every launch. The store can only reorder a list, never launch
-  //      or edit anything.
+  //      panel opens, so a launch or deletion on another monitor is picked up.
+  //      Only unsaved local launches and removals are replayed over what was
+  //      read from disk, so deleting the file or removing a host on another
+  //      monitor is never resurrected by a stale in-memory copy.
   property bool historyLoaded: false
-  property bool historyDirty: false
+  property var historyPendingAdds: []
+  property var historyPendingDeletes: ({})
+  property var historyInFlightAdds: []
+  property var historyInFlightDeletes: ({})
   property string pendingHistory: ""
+
+  function hasPendingHistory() {
+    return root.historyPendingAdds.length > 0 || Object.keys(root.historyPendingDeletes).length > 0
+  }
 
   function loadHistory() {
     if (historyReadProc.running || historyWriteProc.running) return
     historyReadProc.running = true
   }
 
-  // A launch this session already recorded is newer than anything on disk, so
-  // merging keeps both and lets the newer timestamp win for the same alias.
   function applyHistory(text, statusText) {
+    root.tick()
     var status = Diagnostics.parseIoStatus(statusText)
-    if (status.state === "ok") {
-      root.history = Diagnostics.mergeHistory(root.history, Diagnostics.parseHistory(text))
+    var hasAdds = root.historyPendingAdds.length > 0
+    var deletedOnDisk = false
+    var base = null
+
+    if (status.state === "ok") base = Diagnostics.parseHistory(text, root.now)
+    else if (status.state === "missing") base = []
+
+    if (base !== null) {
+      var filtered = []
+      for (var i = 0; i < base.length; i++) {
+        if (root.historyPendingDeletes[":" + base[i].name]) { deletedOnDisk = true; continue }
+        filtered.push(base[i])
+      }
+      root.history = hasAdds ? Diagnostics.mergeHistory(root.historyPendingAdds, filtered, root.now) : filtered
     }
+
     root.historyLoaded = true
-    if (root.historyDirty) root.saveHistory()
+
+    if (status.state === "rejected") return
+    if (hasAdds || deletedOnDisk) {
+      root.saveHistory()
+    } else if (Object.keys(root.historyPendingDeletes).length > 0) {
+      // None of the forgotten aliases existed on disk, so there is nothing to
+      // rewrite (and no empty file to create when the store is missing).
+      root.historyPendingDeletes = ({})
+    }
   }
 
   function recordHistory(name) {
-    root.history = Diagnostics.recordLaunch(root.history, name, Math.floor(Date.now() / 1000))
+    root.tick()
+    var ts = root.now
+    root.history = Diagnostics.recordLaunch(root.history, name, ts)
+    root.historyPendingAdds = Diagnostics.recordLaunch(root.historyPendingAdds, name, ts)
+    if (root.historyPendingDeletes[":" + name]) {
+      var nextDeletes = ({})
+      for (var key in root.historyPendingDeletes) {
+        if (key !== ":" + name) nextDeletes[key] = true
+      }
+      root.historyPendingDeletes = nextDeletes
+    }
     // Read the store again before overwriting it, so a launch from another
-    // bar surface that landed since this panel opened is kept. The read
-    // merges, then the dirty flag saves the result.
-    root.historyDirty = true
+    // bar surface that landed since this panel opened is kept.
     root.loadHistory()
   }
 
   function saveHistory() {
-    if (!root.historyLoaded || historyWriteProc.running) {
-      root.historyDirty = true
-      return
-    }
-    root.historyDirty = false
+    if (!root.historyLoaded || historyWriteProc.running) return
+    root.historyInFlightAdds = root.historyPendingAdds
+    root.historyInFlightDeletes = root.historyPendingDeletes
+    root.historyPendingAdds = []
+    root.historyPendingDeletes = ({})
     // Like the remembered test results, only hosts that are still in the
     // config are kept. A config that could not be read says nothing, so it
     // must not prune the store.
@@ -407,22 +443,60 @@ BarWidget {
       aliases = []
       for (var i = 0; i < root.hosts.length; i++) if (!root.hosts[i].wildcard) aliases.push(root.hosts[i].name)
     }
-    root.pendingHistory = Diagnostics.serializeHistory(root.history, aliases)
+    root.pendingHistory = Diagnostics.serializeHistory(root.history, aliases, root.now)
     historyWriteProc.command = root.script("history.sh").concat(["write", root.historyPath])
     historyWriteProc.running = true
   }
 
   // A renamed or removed host no longer has launches under its old name.
+  // Re-reads disk before writing so a launch on another monitor is kept.
   function forgetHistory(names) {
-    var next = []
-    var changed = false
-    for (var i = 0; i < root.history.length; i++) {
-      if (names.indexOf(root.history[i].name) >= 0) { changed = true; continue }
-      next.push(root.history[i])
+    var nextDeletes = ({})
+    var key
+    for (key in root.historyPendingDeletes) nextDeletes[key] = true
+    var any = false
+    for (var n = 0; n < names.length; n++) {
+      if (!names[n]) continue
+      nextDeletes[":" + names[n]] = true
+      any = true
     }
-    if (!changed) return
+    if (!any) return
+    root.historyPendingDeletes = nextDeletes
+
+    var nextAdds = []
+    for (var a = 0; a < root.historyPendingAdds.length; a++) {
+      if (!nextDeletes[":" + root.historyPendingAdds[a].name]) nextAdds.push(root.historyPendingAdds[a])
+    }
+    root.historyPendingAdds = nextAdds
+
+    var next = []
+    for (var i = 0; i < root.history.length; i++) {
+      if (!nextDeletes[":" + root.history[i].name]) next.push(root.history[i])
+    }
     root.history = next
-    root.saveHistory()
+    root.loadHistory()
+  }
+
+  function finishHistoryWrite(statusText) {
+    var status = Diagnostics.parseIoStatus(statusText)
+    root.pendingHistory = ""
+    if (status.state !== "ok") {
+      var restoredDeletes = ({})
+      var key
+      for (key in root.historyInFlightDeletes) restoredDeletes[key] = true
+      for (key in root.historyPendingDeletes) restoredDeletes[key] = true
+      for (var p = 0; p < root.historyPendingAdds.length; p++) delete restoredDeletes[":" + root.historyPendingAdds[p].name]
+      root.historyPendingDeletes = restoredDeletes
+
+      var surviving = []
+      for (var f = 0; f < root.historyInFlightAdds.length; f++) {
+        if (!restoredDeletes[":" + root.historyInFlightAdds[f].name]) surviving.push(root.historyInFlightAdds[f])
+      }
+      root.historyPendingAdds = Diagnostics.mergeHistory(root.historyPendingAdds, surviving, root.now)
+    }
+    root.historyInFlightAdds = []
+    root.historyInFlightDeletes = ({})
+    if (status.state === "ok" && root.hasPendingHistory()) Qt.callLater(root.loadHistory)
   }
 
   function planFor(name) {
@@ -447,7 +521,7 @@ BarWidget {
     if (!root.write(result.text)) return false
     var patterns = String(fields.Host || "").replace(/^\s+|\s+$/g, "").split(/\s+/)
     root.forget([originalName, patterns.join(" ")])
-    if (patterns.indexOf(originalName) < 0) root.forgetHistory([originalName])
+    if (originalName !== "" && patterns.indexOf(originalName) < 0) root.forgetHistory([originalName])
     return true
   }
 
@@ -777,7 +851,7 @@ BarWidget {
 
   Process {
     id: historyReadProc
-    command: root.script("history.sh").concat(["list", root.historyPath])
+    command: root.script("history.sh").concat(["read", root.historyPath])
     environment: root.trustedEnv
     stdout: StdioCollector { id: historyOut; waitForEnd: true }
     stderr: StdioCollector { id: historyStatus; waitForEnd: true }
@@ -797,12 +871,7 @@ BarWidget {
       historyWriteProc.write(String(SshConfig.utf8Length(text)) + "\n")
       historyWriteProc.write(text)
     }
-    onExited: {
-      var status = Diagnostics.parseIoStatus(historyWriteStatus.text)
-      root.pendingHistory = ""
-      if (status.state === "ok" && root.historyDirty) Qt.callLater(root.loadHistory)
-      else if (status.state !== "ok") root.historyDirty = true
-    }
+    onExited: root.finishHistoryWrite(historyWriteStatus.text)
   }
 
   Timer {

@@ -84,8 +84,10 @@ remove that directory too if you want it gone.
 
 Every `Host` entry ssh reads, including the ones in `Include`d files. Hosts you
 have launched come first, most recently used at the top with a `used … ago`
-note under the name, and the rest keep the order ssh reads them in. Wildcard
-entries (`Host *`) sort to the bottom and are marked as patterns — they are not
+note under the name, and the rest keep the order ssh reads them in. Hosts known
+to be unreachable from their last test sink to the bottom of the host list so
+opening the panel does not put a dead host under `enter`. Wildcard entries
+(`Host *`) sort to the bottom and are marked as patterns — they are not
 somewhere to connect, but they are usually where a surprising value came from.
 
 Opening the panel puts the cursor on the host you used last, so `enter` repeats
@@ -323,6 +325,7 @@ bin/agent.sh                       # what the ssh-agent is holding
 bin/config-read.sh ~/.ssh/config   # the file, if it is safe to read
 bin/config-write.sh ~/.ssh/config <digest>   # replace it, against that digest
 bin/results.sh read ~/.local/state/shilai_li.ssh-manager/results   # remembered tests
+bin/history.sh read ~/.local/state/shilai_li.ssh-manager/history   # launch history
 ```
 
 `effective.sh` and `probe.sh` take an optional trailing config path (`-F`),

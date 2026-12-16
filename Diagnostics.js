@@ -667,9 +667,8 @@ function hostBadge(host, probe) {
 
 // ------------------------------------------------------- launch history
 
-// How many launches the store or the widget's own memory may hold. The file
-// helper enforces the same number; this is the widget-side ceiling so the
-// in-memory list and store cannot drift.
+// How many launches the store and the widget's own memory keep. Enforced here
+// on read, merge and write so the in-memory list and the file stay in sync.
 var HISTORY_LIMIT = 50
 
 // The launch-history store: one line per launch, newest first,
@@ -678,7 +677,7 @@ var HISTORY_LIMIT = 50
 // contain anything. The file is a preference used for sorting, never a launch
 // vector: a name that is not in the configuration is ignored, and a poison
 // value must cost nothing but the ordering it bought.
-function parseHistory(text) {
+function parseHistory(text, now) {
   var raw = trim(text || "")
   if (raw === "") return []
 
@@ -690,13 +689,14 @@ function parseHistory(text) {
     if (!/^[0-9]{1,12}$/.test(fields[1])) continue
     entries.push({ name: fields[2], ts: Number(fields[1]) })
   }
-  return normalizeHistory(entries)
+  return normalizeHistory(entries, now)
 }
 
-// Newest first, one entry per alias. A store written by an older version is
-// sorted here rather than trusted line by line.
-function normalizeHistory(entries) {
-  var now = Math.floor(Date.now() / 1000)
+// Newest first, one entry per alias, dropping malformed, non-positive or
+// future timestamps (matching parseResults's 5-minute clock-skew allowance).
+function normalizeHistory(entries, now) {
+  var limit = (typeof now === "number" && isFinite(now) && now > 0)
+    ? Math.floor(now) : Math.floor(Date.now() / 1000)
   var best = {}
   var order = []
 
@@ -707,8 +707,8 @@ function normalizeHistory(entries) {
     var ts = entry.ts
     if (!validAlias(name)) continue
     if (typeof ts !== "number" || !isFinite(ts)) continue
-    if (ts < 0 || ts > now + 86400) continue
     ts = Math.floor(ts)
+    if (ts <= 0 || ts > limit + 300) continue
     var key = ":" + name
     if (best[key] === undefined) {
       best[key] = { ts: ts, at: i }
@@ -731,16 +731,17 @@ function normalizeHistory(entries) {
   return out
 }
 
-function mergeHistory(first, second) {
-  return normalizeHistory((first || []).concat(second || []))
+function mergeHistory(first, second, now) {
+  return normalizeHistory((first || []).concat(second || []), now)
 }
 
 // A name → timestamp map for the list to sort by. Keys carry the same `:`
 // prefix the rest of the file uses, so an alias called `constructor` cannot
-// collide with an Object.prototype member.
-function historyMap(history) {
+// collide with an Object.prototype member, and key order preserves the
+// newest-first tie-break for launches within the same second.
+function historyMap(history, now) {
   var map = {}
-  var entries = normalizeHistory(history)
+  var entries = normalizeHistory(history, now)
   for (var i = 0; i < entries.length; i++) map[":" + entries[i].name] = entries[i].ts
   return map
 }
@@ -752,12 +753,14 @@ function historyAt(map, name) {
 // A launch puts its alias at the front immediately, so the next open of the
 // panel is already ordered even before the store write lands.
 function recordLaunch(history, name, ts) {
-  if (!validAlias(name) || typeof ts !== "number" || !isFinite(ts)) return normalizeHistory(history)
+  if (!validAlias(name) || typeof ts !== "number" || !isFinite(ts) || Math.floor(ts) <= 0)
+    return normalizeHistory(history)
   var out = [{ name: name, ts: Math.floor(ts) }]
   for (var i = 0; i < (history || []).length; i++) {
     var entry = history[i]
     if (!entry || entry.name === name) continue
-    if (!validAlias(entry.name) || typeof entry.ts !== "number" || !isFinite(entry.ts)) continue
+    if (!validAlias(entry.name) || typeof entry.ts !== "number" || !isFinite(entry.ts) || Math.floor(entry.ts) <= 0)
+      continue
     out.push({ name: entry.name, ts: Math.floor(entry.ts) })
     if (out.length >= HISTORY_LIMIT) break
   }
@@ -768,13 +771,13 @@ function recordLaunch(history, name, ts) {
 // host is not remembered on its behalf — unless the config could not be read,
 // in which case an empty list says nothing and pruning by it would wipe the
 // whole store.
-function serializeHistory(history, aliases) {
+function serializeHistory(history, aliases, now) {
   var keep = null
   if (aliases) {
     keep = {}
     for (var a = 0; a < aliases.length; a++) keep[":" + aliases[a]] = true
   }
-  var entries = normalizeHistory(history)
+  var entries = normalizeHistory(history, now)
   var lines = []
   for (var i = 0; i < entries.length; i++) {
     if (keep && !keep[":" + entries[i].name]) continue
@@ -783,13 +786,22 @@ function serializeHistory(history, aliases) {
   return lines.length > 0 ? lines.join("\n") + "\n" : ""
 }
 
+function isUnreachable(probe) {
+  return !!probe && probe.tested === true && (probe.tcp === "fail" || probe.auth === "unreachable")
+}
+
 // Concrete hosts, newest launch first — a host that was launched yesterday
 // sorts above one that was not launched at all, and one launched ten minutes
 // ago sorts above both. The ones nobody launched keep the order the config
-// declares them in, which is the order ssh reads them. The wildcard blocks
-// stay at the bottom, as they always were.
-function orderHosts(hosts, recency) {
+// declares them in, which is the order ssh reads them. Hosts known to be
+// unreachable from their last test sink to the bottom of the concrete hosts
+// (keeping their own recency/config order), and wildcard blocks stay last.
+function orderHosts(hosts, recency, probes) {
   var rec = recency || {}
+  var probeMap = probes || null
+  var rank = {}
+  var keys = Object.keys(rec)
+  for (var r = 0; r < keys.length; r++) rank[keys[r]] = r
   var concrete = []
   var patterns = []
   for (var i = 0; i < (hosts || []).length; i++) {
@@ -797,13 +809,21 @@ function orderHosts(hosts, recency) {
     else concrete.push({ host: hosts[i], at: i })
   }
   concrete.sort(function(a, b) {
+    var au = probeMap ? isUnreachable(probeMap[":" + a.host.name]) : false
+    var bu = probeMap ? isUnreachable(probeMap[":" + b.host.name]) : false
+    if (au !== bu) return au ? 1 : -1
     var at = historyAt(rec, a.host.name)
     var bt = historyAt(rec, b.host.name)
     var ah = typeof at === "number"
     var bh = typeof bt === "number"
     if (ah && !bh) return -1
     if (!ah && bh) return 1
-    if (ah && bh && at !== bt) return bt - at
+    if (ah && bh) {
+      if (at !== bt) return bt - at
+      var ar = rank[":" + a.host.name]
+      var br = rank[":" + b.host.name]
+      if (ar !== br) return ar - br
+    }
     return a.at - b.at
   })
   var out = []
